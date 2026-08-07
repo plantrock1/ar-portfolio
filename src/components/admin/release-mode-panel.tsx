@@ -2,23 +2,15 @@
 
 import { useEffect, useState } from "react";
 
-// Admin UI for release-mode deployments (SITE_MODE=releases).
+// Airtable connection panel for release-mode deployments
+// (SITE_MODE=releases): the OAuth handshake plus the base/table the
+// upcoming_releases sync reads from, and the last-sync status line.
 //
-// One "Refresh all" button runs both data pulls, plus "Airtable only" /
-// "Spotify only" escape hatches for re-running a single side:
-//
-//   - Airtable sync — /api/admin/airtable/sync, pulling upcoming_releases
-//     from the configured base + table. Runs FIRST in "Refresh all"
-//     because it finishes in a couple of seconds, so the slow Spotify pass
-//     never delays it.
-//   - Spotify refresh — /api/cron/refresh-releases (dual-authed to accept
-//     the admin cookie), populating latest_releases for the roster.
-//
-// The two are independent, so "Refresh all" runs the second even if the
-// first fails, and reports both outcomes.
-//
-// Airtable also needs a one-time "Connect Airtable" OAuth handshake plus a
-// base/table selection before it can sync.
+// Running the sync is NOT done here — the dashboard's sticky refresh bar
+// owns every refresh button so they're reachable without navigating into
+// this section. `status` is owned by the dashboard for the same reason:
+// the bar needs to know whether Airtable is configured before it can
+// enable the Airtable buttons.
 //
 // Only rendered when siteMode === "releases" in the parent dashboard.
 
@@ -34,29 +26,20 @@ export type AirtableStatus = {
 type Base = { id: string; name: string };
 type Table = { id: string; name: string };
 
-// Which of the three refresh buttons is mid-flight. Only one runs at a
-// time — "all" drives both fetches sequentially.
-type RunKind = "all" | "airtable" | "spotify";
-
 export function ReleaseModePanel({
-  initialStatus,
+  status,
+  setStatus,
 }: {
-  initialStatus: AirtableStatus | null;
+  status: AirtableStatus | null;
+  setStatus: React.Dispatch<React.SetStateAction<AirtableStatus | null>>;
 }) {
-  const [status, setStatus] = useState<AirtableStatus | null>(initialStatus);
   const [bases, setBases] = useState<Base[] | null>(null);
   const [tables, setTables] = useState<Table[] | null>(null);
   const [loadingBases, setLoadingBases] = useState(false);
   const [loadingTables, setLoadingTables] = useState(false);
   const [savingConfig, setSavingConfig] = useState(false);
-  const [running, setRunning] = useState<RunKind | null>(null);
   const [message, setMessage] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
-
-  // Airtable can only sync once it's connected AND pointed at a base/table.
-  const airtableReady = Boolean(
-    status?.connected && status.baseId && status.tableName,
-  );
 
   // Callback flag from ?airtable=connected/error after the OAuth round trip.
   useEffect(() => {
@@ -176,143 +159,11 @@ export function ReleaseModePanel({
     }
   }
 
-  // Both runners return their success line and throw on failure, so run()
-  // can compose them and report each side's outcome independently.
-
-  async function syncAirtable(): Promise<string> {
-    try {
-      const res = await fetch("/api/admin/airtable/sync", { method: "POST" });
-      const data = await res.json();
-      if (!res.ok) throw new Error(data.error ?? "sync failed");
-      let msg = `Synced. Fetched ${data.fetched}, upserted ${data.upserted}, removed ${data.removed}, skipped ${data.skipped}.`;
-      if (data.diagnostic) {
-        const d = data.diagnostic;
-        const skipReasonStr = Object.entries(d.skipReasonCounts)
-          .map(([r, n]) => `${n}× ${r}`)
-          .join("; ");
-        msg +=
-          `\n\nSkipped past-date rows: ${d.skippedPastDates}. Row-error skips: ${skipReasonStr || "(none)"}.` +
-          `\n\nAll Airtable columns seen (${d.allFieldNames.length}): ${d.allFieldNames.join(", ")}`;
-      } else if (data.errors?.length && data.upserted < data.fetched) {
-        msg += ` First skip reason: ${data.errors[0].reason}`;
-      }
-      setStatus((s) =>
-        s
-          ? {
-              ...s,
-              syncStatus: "done",
-              lastSyncedAt: new Date().toISOString(),
-              lastError: data.errors?.length ? data.errors[0].reason : null,
-            }
-          : s,
-      );
-      return msg;
-    } catch (e) {
-      const message = e instanceof Error ? e.message : "sync failed";
-      setStatus((s) =>
-        s ? { ...s, syncStatus: "error", lastError: message } : s,
-      );
-      throw new Error(message);
-    }
-  }
-
-  async function refreshSpotify(): Promise<string> {
-    const res = await fetch("/api/cron/refresh-releases", { method: "POST" });
-    const data = await res.json();
-    if (!res.ok) throw new Error(data.error ?? "refresh failed");
-    return `Refreshed ${data.updated}/${data.total} artists' latest releases. ${data.skipped} skipped.`;
-  }
-
-  async function run(kind: RunKind) {
-    setRunning(kind);
-    setError(null);
-    setMessage(null);
-    const results: string[] = [];
-    const errors: string[] = [];
-    try {
-      // Airtable first: it takes seconds, where the Spotify pass walks the
-      // whole roster. Doing it first means upcoming releases land promptly
-      // even when the Spotify half runs long or fails.
-      if (kind !== "spotify") {
-        if (airtableReady) {
-          try {
-            results.push(`Airtable — ${await syncAirtable()}`);
-          } catch (e) {
-            errors.push(
-              `Airtable — ${e instanceof Error ? e.message : "sync failed"}`,
-            );
-          }
-        } else if (kind === "all") {
-          results.push("Airtable — skipped (not connected/configured).");
-        }
-      }
-      if (kind !== "airtable") {
-        try {
-          results.push(`Spotify — ${await refreshSpotify()}`);
-        } catch (e) {
-          errors.push(
-            `Spotify — ${e instanceof Error ? e.message : "refresh failed"}`,
-          );
-        }
-      }
-      setMessage(results.length ? results.join("\n\n") : null);
-      setError(errors.length ? errors.join("\n\n") : null);
-    } finally {
-      setRunning(null);
-    }
-  }
-
   return (
     <section className="rounded-xl border border-white/5 bg-white/[0.02] p-6 mb-8">
       <div className="flex items-baseline justify-between mb-4">
-        <h2 className="display text-xl text-white">Releases</h2>
+        <h2 className="display text-xl text-white">Airtable</h2>
         <span className="text-xs text-white/40">Release-mode deployment</span>
-      </div>
-
-      {/* Refresh controls ---------------------------------------------- */}
-      <div className="border-b border-white/5 pb-5 mb-5">
-        <p className="text-xs text-white/50 mb-3">
-          Refresh all runs the Airtable sync first (it takes seconds), then
-          the Spotify latest-release pass across the roster. Both also run
-          daily via cron — use these to force an update now.
-        </p>
-        <div className="flex flex-wrap items-center gap-2">
-          <button
-            type="button"
-            onClick={() => run("all")}
-            disabled={running !== null}
-            className="rounded-lg bg-white px-4 py-2 text-sm font-medium text-black hover:bg-white/90 disabled:opacity-50"
-          >
-            {running === "all" ? "Refreshing…" : "Refresh all"}
-          </button>
-          <button
-            type="button"
-            onClick={() => run("airtable")}
-            disabled={running !== null || !airtableReady}
-            className="rounded-lg border border-white/15 px-4 py-2 text-sm text-white hover:bg-white/5 disabled:opacity-50"
-          >
-            {running === "airtable" ? "Syncing…" : "Airtable only"}
-          </button>
-          <button
-            type="button"
-            onClick={() => run("spotify")}
-            disabled={running !== null}
-            className="rounded-lg border border-white/15 px-4 py-2 text-sm text-white hover:bg-white/5 disabled:opacity-50"
-          >
-            {running === "spotify" ? "Refreshing…" : "Spotify only"}
-          </button>
-        </div>
-      </div>
-
-      {/* Spotify latest-release refresh -------------------------------- */}
-      <div className="border-b border-white/5 pb-5 mb-5">
-        <div className="text-[10px] uppercase tracking-widest text-white/40 mb-2">
-          Latest release · Spotify
-        </div>
-        <p className="text-xs text-white/50">
-          Pulls each artist&apos;s most recent album/single from Spotify and
-          caches it for the artist page.
-        </p>
       </div>
 
       {/* Airtable connection ------------------------------------------- */}

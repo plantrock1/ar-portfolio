@@ -10,6 +10,10 @@ import {
   type AirtableStatus,
 } from "@/components/admin/release-mode-panel";
 import { renderInlineItalics } from "@/lib/inline-markdown";
+import {
+  refreshLatestReleases,
+  syncAirtable,
+} from "@/lib/admin/release-refresh";
 
 const SECTION_LABELS: Record<SectionId, string> = {
   roster: "Roster",
@@ -157,6 +161,21 @@ export function AdminDashboard({
     slug: null,
   });
   const [isTriggeringGha, startTriggerGha] = useTransition();
+  // Release-mode refresh state. Airtable status lives here rather than in
+  // ReleaseModePanel because the refresh bar needs it to decide whether the
+  // Airtable buttons are usable, and the bar renders even when that section
+  // isn't open.
+  const [airtableStatus, setAirtableStatus] = useState<AirtableStatus | null>(
+    initialAirtableStatus,
+  );
+  const [releaseAction, setReleaseAction] = useState<
+    "all" | "airtable" | "spotify" | null
+  >(null);
+  const airtableReady = Boolean(
+    airtableStatus?.connected &&
+      airtableStatus.baseId &&
+      airtableStatus.tableName,
+  );
 
   // Always-on polling so runs triggered anywhere (admin, GHA UI, cron) show
   // progress here. Cadence adapts to the situation:
@@ -328,9 +347,9 @@ export function AdminDashboard({
     })();
   }, []);
 
-  async function triggerGhaRefresh(type: "shallow" | "deep") {
-    setError(null);
-    setMessage(null);
+  // Fires the workflow and returns its banner line; throws on failure so
+  // callers can fold the outcome in with other steps' results.
+  async function triggerGhaWorkflow(type: "shallow" | "deep") {
     setRun(optimisticRun(type));
     const res = await fetch("/api/admin/trigger-workflow", {
       method: "POST",
@@ -339,14 +358,96 @@ export function AdminDashboard({
     });
     const data = await parseResponse(res);
     if (!res.ok) {
-      setError(data.error ?? "Failed to trigger workflow");
       setRun(null);
-      return;
+      throw new Error(data.error ?? "Failed to trigger workflow");
     }
-    setMessage(
-      `Triggered on GitHub. Progress appears here once the job starts (~30s).`,
-    );
     startTriggerGha(() => router.refresh());
+    return `Triggered on GitHub. Progress appears here once the job starts (~30s).`;
+  }
+
+  async function triggerGhaRefresh(type: "shallow" | "deep") {
+    setError(null);
+    setMessage(null);
+    try {
+      setMessage(await triggerGhaWorkflow(type));
+    } catch (e) {
+      setError(
+        e instanceof Error ? e.message : "Failed to trigger workflow",
+      );
+    }
+  }
+
+  // Release-mode refresh. "all" runs both sides; the two "only" variants
+  // re-run one of them.
+  //
+  // Airtable goes first because it finishes in seconds against a live API,
+  // where the Spotify side ends with a GitHub Actions scrape that takes
+  // minutes — so upcoming releases land promptly instead of queueing behind
+  // it. The sides are independent, so a failure in one still lets the other
+  // run, and both outcomes get reported.
+  async function runReleaseRefresh(kind: "all" | "airtable" | "spotify") {
+    setReleaseAction(kind);
+    setError(null);
+    setMessage(null);
+    const results: string[] = [];
+    const errors: string[] = [];
+    try {
+      if (kind !== "spotify") {
+        if (airtableReady) {
+          try {
+            const { summary, rowError } = await syncAirtable();
+            results.push(`Airtable — ${summary}`);
+            setAirtableStatus((s) =>
+              s
+                ? {
+                    ...s,
+                    syncStatus: "done",
+                    lastSyncedAt: new Date().toISOString(),
+                    lastError: rowError,
+                  }
+                : s,
+            );
+          } catch (e) {
+            const msg = e instanceof Error ? e.message : "sync failed";
+            errors.push(`Airtable — ${msg}`);
+            setAirtableStatus((s) =>
+              s ? { ...s, syncStatus: "error", lastError: msg } : s,
+            );
+          }
+        } else if (kind === "all") {
+          results.push("Airtable — skipped (not connected/configured).");
+        }
+      }
+
+      if (kind !== "airtable") {
+        // Cached latest-release lookup (fast, Spotify Web API) …
+        try {
+          results.push(`Spotify — ${await refreshLatestReleases()}`);
+        } catch (e) {
+          errors.push(
+            `Spotify — ${e instanceof Error ? e.message : "refresh failed"}`,
+          );
+        }
+        // … then the scrape that fills in listener + stream counts. Async:
+        // this only kicks off the workflow, and the progress bar takes over.
+        if (gha.configured) {
+          try {
+            results.push(
+              `Spotify scrape — ${await triggerGhaWorkflow("shallow")}`,
+            );
+          } catch (e) {
+            errors.push(
+              `Spotify scrape — ${e instanceof Error ? e.message : "trigger failed"}`,
+            );
+          }
+        }
+      }
+
+      setMessage(results.length ? results.join("\n\n") : null);
+      setError(errors.length ? errors.join("\n\n") : null);
+    } finally {
+      setReleaseAction(null);
+    }
   }
 
 
@@ -669,35 +770,65 @@ export function AdminDashboard({
         </button>
       </div>
 
-      {gha.configured ? (
+      {/* Release mode keeps the bar even without GitHub Actions configured:
+          the Airtable sync and the latest-release pull are plain API calls,
+          and only the scrape needs a workflow. */}
+      {gha.configured || siteMode === "releases" ? (
         <div className="sticky top-0 z-30 -mx-6 mb-8 border-b border-white/5 bg-black/70 backdrop-blur-md px-6 py-3">
           <div className="flex flex-wrap items-center gap-3">
             <div className="text-[10px] uppercase tracking-widest text-white/40 shrink-0">
               Refresh
             </div>
-            <div className="flex items-center gap-2 shrink-0">
-              <button
-                onClick={() => triggerGhaRefresh("shallow")}
-                disabled={
-                  isTriggeringGha || run?.status === "running"
-                }
-                className={
-                  siteMode === "releases"
-                    ? "rounded-lg bg-[#1db954] px-3 py-1.5 text-xs font-medium text-black hover:bg-[#1ed760] disabled:opacity-40"
-                    : "rounded-lg border border-white/15 px-3 py-1.5 text-xs text-white hover:bg-white/5 disabled:opacity-50"
-                }
-                title={
-                  siteMode === "releases"
-                    ? "Refresh: monthly listeners + latest release streams"
-                    : "Shallow refresh: monthly listeners + top 5 tracks (3–10 min)"
-                }
-              >
-                {isTriggeringGha
-                  ? "Triggering…"
-                  : siteMode === "releases"
-                    ? "Refresh"
-                    : "Shallow"}
-              </button>
+            <div className="flex flex-wrap items-center gap-2 shrink-0">
+              {siteMode === "releases" ? (
+                <>
+                  <button
+                    onClick={() => runReleaseRefresh("all")}
+                    disabled={
+                      releaseAction !== null ||
+                      isTriggeringGha ||
+                      run?.status === "running"
+                    }
+                    className="rounded-lg bg-[#1db954] px-3 py-1.5 text-xs font-medium text-black hover:bg-[#1ed760] disabled:opacity-40"
+                    title="Airtable sync, then latest releases + the Spotify scrape"
+                  >
+                    {releaseAction === "all" ? "Refreshing…" : "Refresh"}
+                  </button>
+                  <button
+                    onClick={() => runReleaseRefresh("spotify")}
+                    disabled={
+                      releaseAction !== null ||
+                      isTriggeringGha ||
+                      run?.status === "running"
+                    }
+                    className="rounded-lg border border-white/15 px-3 py-1.5 text-xs text-white hover:bg-white/5 disabled:opacity-50"
+                    title="Latest releases + monthly listeners / stream counts"
+                  >
+                    {releaseAction === "spotify" ? "Refreshing…" : "Spotify only"}
+                  </button>
+                  <button
+                    onClick={() => runReleaseRefresh("airtable")}
+                    disabled={releaseAction !== null || !airtableReady}
+                    className="rounded-lg border border-white/15 px-3 py-1.5 text-xs text-white hover:bg-white/5 disabled:opacity-50"
+                    title={
+                      airtableReady
+                        ? "Sync upcoming releases from Airtable"
+                        : "Connect Airtable and pick a base/table first"
+                    }
+                  >
+                    {releaseAction === "airtable" ? "Syncing…" : "Airtable only"}
+                  </button>
+                </>
+              ) : (
+                <button
+                  onClick={() => triggerGhaRefresh("shallow")}
+                  disabled={isTriggeringGha || run?.status === "running"}
+                  className="rounded-lg border border-white/15 px-3 py-1.5 text-xs text-white hover:bg-white/5 disabled:opacity-50"
+                  title="Shallow refresh: monthly listeners + top 5 tracks (3–10 min)"
+                >
+                  {isTriggeringGha ? "Triggering…" : "Shallow"}
+                </button>
+              )}
               {siteMode !== "releases" ? (
                 <button
                   onClick={() => triggerGhaRefresh("deep")}
@@ -764,7 +895,7 @@ export function AdminDashboard({
               </div>
               <AdminTile
                 title="Releases · Airtable"
-                subtitle="Refresh releases from Spotify · Connect + sync Airtable"
+                subtitle="Connect Airtable · pick the base + table to sync"
                 onClick={() => setCurrentSection("releases")}
                 accent
               />
@@ -815,7 +946,10 @@ export function AdminDashboard({
           title="Releases · Airtable"
           onBack={() => setCurrentSection("hub")}
         >
-          <ReleaseModePanel initialStatus={initialAirtableStatus} />
+          <ReleaseModePanel
+            status={airtableStatus}
+            setStatus={setAirtableStatus}
+          />
         </SectionView>
       ) : null}
 
