@@ -792,7 +792,7 @@ export function AdminDashboard({
                     className="rounded-lg bg-[#1db954] px-3 py-1.5 text-xs font-medium text-black hover:bg-[#1ed760] disabled:opacity-40"
                     title="Airtable sync, then latest releases + the Spotify scrape"
                   >
-                    {releaseAction === "all" ? "Refreshing…" : "Refresh"}
+                    {releaseAction === "all" ? "Refreshing…" : "Refresh All"}
                   </button>
                   <button
                     onClick={() => runReleaseRefresh("spotify")}
